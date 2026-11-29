@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-wegdBpCs6wlNfFpKl5i15khg5Wh/o1o1+ci1GfnIBh0='; style-src 'sha256-HCOvatGwPrkMPZaVUz1zgbq2E7eWRR6Rh9ECFzJCRmM='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🔒 登录卡</title>
+<style>
+:root { --bg: #fff; --fg: #111; --mute: #555; --line: #bbb; --box: #f4f4f4; --accent: #0a5; --bad: #b00; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #eee; --mute: #aaa; --line: #555; --box: #1d1d1d; --accent: #3c8; --bad: #f66; } }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font: 17px/1.45 -apple-system, system-ui, sans-serif; }
+#site { font-size: 30px; font-weight: 700; word-break: break-all; margin: 4px 0 0; }
+#label { color: var(--mute); margin: 0 0 4px; }
+.hint { color: var(--mute); font-size: 15px; margin: 6px 0 14px; }
+.field { margin: 14px 0; }
+.field label { display: block; font-weight: 600; margin-bottom: 4px; }
+.row { display: flex; gap: 8px; }
+input { flex: 1; min-width: 0; font-size: 20px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--box); color: var(--fg); }
+button { font-size: 17px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--box); color: var(--fg); }
+#send { width: 100%; margin-top: 10px; font-size: 20px; font-weight: 700; background: var(--accent); color: #fff; border: 0; padding: 14px; }
+#send:disabled { opacity: .4; }
+#status { margin-top: 12px; min-height: 1.5em; }
+#status.bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<p class="hint">🔒 这张卡只给这个网站用 · This card is for this site only</p>
+<h1 id="site">…</h1>
+<p id="label"></p>
+<p class="hint" id="what"></p>
+<div id="fields"></div>
+<button id="send" type="button" disabled>🔒 锁好并发送 · Lock and send</button>
+<p id="status" role="status"></p>
+<p class="hint">内容在这部手机上加密，只有守卫能打开；网页本身什么也收不到。<br>Locked on this phone; only the guard can open it. This web page receives nothing.</p>
+<script>
+"use strict";
+// desk-lock page v1. Reads the card request from the address (no secret is ever in it), locks what is typed with
+// ECDH P-256 + HKDF-SHA-256 + AES-256-GCM to the guard's public key, and hands only the locked text to Telegram
+// (web_app_data_send, keyboard-button Mini Apps). No network, no storage, no outside code.
+(function () {
+  var PAD = 2944;          // every locked plaintext is exactly this many bytes, so Telegram cannot see lengths
+  var MAX_FIELDS = 8, MAX_VALUE = 256;
+  var KNOWN = { account: "账号 · Account", password: "密码 · Password", code: "验证码 · Code",
+    birthday: "生日 · Birthday", phone: "电话 · Phone", email: "邮箱 · Email", name: "姓名 · Name",
+    member: "会员号 · Member number", pin: "PIN 码 · PIN", answer: "安全问题答案 · Security answer",
+    "账号": "账号 · Account", "密码": "密码 · Password", "验证码": "验证码 · Code", "生日": "生日 · Birthday",
+    "电话": "电话 · Phone", "邮箱": "邮箱 · Email", "会员号": "会员号 · Member number" };
+  var $ = function (id) { return document.getElementById(id); };
+  var status = function (msg, bad) { $("status").textContent = msg; $("status").className = bad ? "bad" : ""; };
+  var q = new URLSearchParams(location.search);
+
+  function b64uDecode(s) {
+    if (!/^[A-Za-z0-9_-]+$/.test(s)) throw new Error("b64");
+    var bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function b64uEncode(bytes) {
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function concat(a, b) { var o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; }
+
+  // ---- the request, checked strictly; anything odd and the page refuses to take input ----
+  var req;
+  try {
+    var site = q.get("s") || "", chal = q.get("c") || "", key = b64uDecode(q.get("k") || "!");
+    var exp = parseInt(q.get("e") || "", 10), mode = q.get("m") === "code" ? "code" : "card";
+    if (q.get("v") !== "1") throw new Error("version");
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(site) || site.length > 253) throw new Error("site");
+    if (!/^[A-Za-z0-9_-]{22}$/.test(chal)) throw new Error("challenge");
+    if (key.length !== 65 || key[0] !== 4) throw new Error("key");
+    if (!(exp > 0)) throw new Error("expiry");
+    var specs = (q.get("f") || "").split(","), fields = [], seen = Object.create(null);
+    if (specs.length < 1 || specs.length > MAX_FIELDS) throw new Error("fields");
+    specs.forEach(function (sp) {
+      var m = /^([\p{L}\p{N} _.-]{1,24}):([tpc])$/u.exec(sp);
+      if (!m || seen[m[1]]) throw new Error("field");
+      seen[m[1]] = 1;
+      fields.push({ name: m[1], kind: m[2] });
+    });
+    var label = (q.get("l") || "").slice(0, 40);
+    req = { site: site, chal: chal, key: key, exp: exp, mode: mode, fields: fields, label: label };
+  } catch (e) {
+    $("site").textContent = "⚠️";
+    status("这个按钮的地址不对，请回到聊天重新要一张卡。 · This button's address is not valid; ask again in the chat.", true);
+    return;
+  }
+
+  // ---- Telegram's own return channel (same calls as Telegram's telegram-web-app.js, without loading it) ----
+  function telegramSend(data) {
+    var ev = JSON.stringify({ data: data });
+    if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {
+      window.TelegramWebviewProxy.postEvent("web_app_data_send", ev); return true;
+    }
+    var wk = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.performAction;
+    if (wk) {  // Telegram iOS's own proxy posts exactly this; a fallback if the proxy object is not there yet
+      wk.postMessage({ eventName: "web_app_data_send", eventData: ev }); return true;
+    }
+    if (window.external && "notify" in window.external) {
+      window.external.notify(JSON.stringify({ eventType: "web_app_data_send", eventData: { data: data } })); return true;
+    }
+    if (window.parent !== window) {
+      window.parent.postMessage(JSON.stringify({ eventType: "web_app_data_send", eventData: { data: data } }),
+        "https://web.telegram.org");
+      return true;
+    }
+    return false;
+  }
+  function telegramEvent(name) {  // tell Telegram the page is ready and may use the full height; harmless elsewhere
+    try { if (window.TelegramWebviewProxy) window.TelegramWebviewProxy.postEvent(name, ""); } catch (e) { /* ignore */ }
+  }
+
+  // ---- show the request ----
+  $("site").textContent = req.site;
+  $("label").textContent = req.label;
+  var until = new Date(req.exp * 1000);
+  $("what").textContent = (req.mode === "code" ? "输入网站刚发给你的验证码 · Enter the code the site just sent you"
+    : "填写登录卡 · Fill in the sign-in card") + " · 有效到 Valid until " +
+    ("0" + until.getHours()).slice(-2) + ":" + ("0" + until.getMinutes()).slice(-2);
+  var inputs = [], switches = [];
+  req.fields.forEach(function (f, i) {
+    var wrap = document.createElement("div"); wrap.className = "field";
+    var lab = document.createElement("label"); lab.htmlFor = "f" + i;
+    lab.textContent = Object.prototype.hasOwnProperty.call(KNOWN, f.name) ? KNOWN[f.name] : f.name;
+    var row = document.createElement("div"); row.className = "row";
+    var inp = document.createElement("input"); inp.id = "f" + i; inp.maxLength = MAX_VALUE;
+    inp.autocomplete = f.kind === "c" ? "one-time-code" : "off";
+    inp.autocapitalize = "off"; inp.spellcheck = false; inp.setAttribute("autocorrect", "off");
+    inp.type = f.kind === "p" ? "password" : "text";
+    if (f.kind === "c") inp.inputMode = "numeric";
+    row.appendChild(inp);
+    if (f.kind === "p") {
+      var sw = document.createElement("button"); sw.type = "button"; sw.textContent = "显示 Show";
+      sw.addEventListener("click", function () {
+        var show = inp.type === "password";
+        inp.type = show ? "text" : "password"; sw.textContent = show ? "隐藏 Hide" : "显示 Show";
+      });
+      row.appendChild(sw); switches.push(sw);
+    }
+    wrap.appendChild(lab); wrap.appendChild(row); $("fields").appendChild(wrap);
+    inputs.push(inp);
+  });
+  if (!(window.crypto && crypto.subtle)) { status("这个浏览器不能加密。 · This browser cannot lock the card.", true); return; }
+  $("send").disabled = false;
+  telegramEvent("web_app_ready"); telegramEvent("web_app_expand");
+
+  // ---- lock and send ----
+  function utf8(s) { return new TextEncoder().encode(s); }
+  async function lock(pairs) {
+    var base = { v: 1, c: req.chal, s: req.site, f: pairs, p: "" };
+    var room = PAD - utf8(JSON.stringify(base)).length;
+    if (room < 0) return null;
+    base.p = new Array(room + 1).join(" ");
+    var plain = utf8(JSON.stringify(base));
+    var C = crypto.subtle, curve = { name: "ECDH", namedCurve: "P-256" };
+    var them = await C.importKey("raw", req.key, curve, false, []);
+    var mine = await C.generateKey(curve, false, ["deriveBits"]);
+    var minePub = new Uint8Array(await C.exportKey("raw", mine.publicKey));
+    var shared = await C.deriveBits({ name: "ECDH", public: them }, mine.privateKey, 256);
+    var hk = await C.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+    var aes = await C.deriveKey({ name: "HKDF", hash: "SHA-256", salt: concat(minePub, req.key), info: utf8("desk-lock/v1") },
+      hk, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    var head = concat(new Uint8Array([1]), minePub), iv = crypto.getRandomValues(new Uint8Array(12));
+    var ct = new Uint8Array(await C.encrypt({ name: "AES-GCM", iv: iv, additionalData: head }, aes, plain));
+    plain.fill(0);
+    return b64uEncode(concat(concat(head, iv), ct));
+  }
+  $("send").addEventListener("click", async function () {
+    if (Date.now() / 1000 > req.exp) { status("这张卡已过期，请回到聊天重新要一张。 · This card has expired; ask again in the chat.", true); return; }
+    var pairs = [];
+    for (var i = 0; i < inputs.length; i++) {
+      var v = req.fields[i].kind === "p" ? inputs[i].value : inputs[i].value.trim();  // passwords exactly as typed
+      if (!v.trim()) { status("请把每一格都填上。 · Please fill in every box.", true); inputs[i].focus(); return; }
+      if (/[\u0000-\u001f\u007f]/.test(v) || v.length > MAX_VALUE) { status("这一格的内容不对。 · This box has characters that cannot be sent.", true); inputs[i].focus(); return; }
+      pairs.push([req.fields[i].name, v]);
+    }
+    $("send").disabled = true;
+    status("正在加密… · Locking…");
+    try {
+      var blob = await lock(pairs);
+      pairs = null;
+      if (!blob) { $("send").disabled = false; status("内容太长，放不进一张卡。 · Too long to fit in one card.", true); return; }
+      inputs.forEach(function (inp, j) { inp.value = ""; if (req.fields[j].kind === "p") inp.type = "password"; });
+      switches.forEach(function (sw) { sw.textContent = "显示 Show"; });
+      if (!telegramSend(blob)) { status("请在 Telegram 里点按钮打开。 · Open this from the button in Telegram.", true); return; }
+      status("已锁好并发送 ✓ · Locked and sent ✓");
+    } catch (e) {
+      inputs.forEach(function (inp) { inp.value = ""; });
+      status("没有发出去，请回到聊天重新要一张卡。 · Not sent; ask again in the chat.", true);
+    }
+  });
+})();
+</script>
+</body>
+</html>
